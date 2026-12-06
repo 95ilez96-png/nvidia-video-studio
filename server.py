@@ -180,16 +180,19 @@ async def vk_callback(request: Request):
     except Exception:
         return PlainTextResponse("bad request", status_code=400)
 
+    event_type = event.get("type")
+
+    # VK's initial confirmation callback may not include the secret field.
+    # Return the exact confirmation code before validating secrets on regular events.
+    if event_type == "confirmation":
+        if not VK_CONFIRMATION_CODE:
+            return PlainTextResponse("VK_CONFIRMATION_CODE is not configured", status_code=500)
+        return PlainTextResponse(VK_CONFIRMATION_CODE, media_type="text/plain")
+
     if VK_CALLBACK_SECRET:
         supplied_secret = event.get("secret", "")
         if supplied_secret != VK_CALLBACK_SECRET:
             return PlainTextResponse("forbidden", status_code=403)
-
-    event_type = event.get("type")
-    if event_type == "confirmation":
-        if not VK_CONFIRMATION_CODE:
-            return PlainTextResponse("VK_CONFIRMATION_CODE is not configured", status_code=500)
-        return PlainTextResponse(VK_CONFIRMATION_CODE)
 
     if event_type == "message_new":
         event_id = event.get("event_id")
