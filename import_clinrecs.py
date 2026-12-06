@@ -77,9 +77,9 @@ async def main(manifest_path: str) -> None:
                     version=version,
                     approved_date=str(item["year"]).strip(),
                     status=str(item["status"]).strip(),
+                    registry_id=doc_id,
+                    age_group=str(item["age_group"]).strip(),
                 )
-                result["registry_id"] = doc_id
-                result["age_group"] = str(item["age_group"]).strip()
                 results.append(result)
                 print(json.dumps(result, ensure_ascii=False))
             finally:
