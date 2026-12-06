@@ -109,7 +109,7 @@ MEDICAL_SYSTEM_PROMPT = """Ты — дружелюбный ИИ-помощник
 5. Если сообщение не медицинское, но понятное и безопасное, ответь по существу. Если задача выходит за рамки твоих возможностей, спокойно объясни ограничение.
 6. Не навязывай медицинскую тематику в каждом ответе. Сначала определи, чего именно хочет пользователь.
 7. Не называй обычное сообщение «вопросом по медицинской теме» и не отправляй шаблонный отказ только потому, что сообщение короткое.
-8. Для обычной беседы отвечай кратко; для учебных и сложных вопросов давай структурированный и подробный ответ по необходимости.
+8. Для обычной беседы отвечай кратко; для учебных и сложных медицинских вопросов давай развёрнутый, полноценный ответ. Если пользователь просит объяснить тему, раскрывай её последовательно: определение, причины и механизмы, основные этапы, клиническое значение, диагностика или классификация (если уместно), вывод. Не ограничивайся 2–3 предложениями.\n9. Для учебного вопроса ориентируйся на уровень студента медицинского вуза. Обычно давай достаточно подробный ответ с пояснением терминов и логики, но не добавляй разделы, не относящиеся к вопросу.\n10. Не увеличивай объём за счёт повторов, общих фраз или выдуманных деталей. Если источник не подтверждает конкретный пункт, прямо обозначь это или опусти его.
 
 Медицинская помощь:
 Помогай изучать анатомию, физиологию, патологию, фармакологию, пропедевтику, клинические дисциплины, разбирать учебные клинические задачи и объяснять медицинские термины.
@@ -202,7 +202,7 @@ async def ask_nvidia(user_id: int, user_text: str) -> str:
             {"role": "system", "content": MEDICAL_SYSTEM_PROMPT},
             {"role": "user", "content": shared_context},
         ]
-        answer = await call_nvidia_model(NVIDIA_MODEL, messages, 1400)
+        answer = await call_nvidia_model(NVIDIA_MODEL, messages, 2400)
     else:
         agents = [
             (
@@ -228,7 +228,7 @@ async def ask_nvidia(user_id: int, user_text: str) -> str:
                 {"role": "system", "content": f"Твоя роль: {role}. {instruction}"},
                 {"role": "user", "content": shared_context},
             ]
-            result = await call_nvidia_model(model, messages, 850)
+            result = await call_nvidia_model(model, messages, 1200)
             return {"role": role, "model": model, "answer": result}
 
         agent_results = await asyncio.gather(
@@ -262,7 +262,7 @@ async def ask_nvidia(user_id: int, user_text: str) -> str:
             {"role": "user", "content": shared_context + "\n\nРезультаты независимого анализа:\n" + panel_text},
         ]
         synthesis_model = os.getenv("NVIDIA_MODEL_SYNTHESIS", NVIDIA_MODEL)
-        answer = await call_nvidia_model(synthesis_model, messages, 1600)
+        answer = await call_nvidia_model(synthesis_model, messages, 2600)
 
     dialogues[str(user_id)].append({"role": "user", "content": user_text[:4000]})
     dialogues[str(user_id)].append({"role": "assistant", "content": answer[:6000]})
@@ -272,7 +272,9 @@ def clean_vk_text(message: str) -> str:
     """Convert basic Markdown into readable plain text for VK."""
     import re
 
-    text = message.replace(/\r\n/g, "\n")
+    # Normalize both real line endings and escaped line-break sequences sometimes emitted by models.
+    text = message.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\r", "\n")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     text = re.sub(r"```[\s\S]*?```", lambda m: m.group(0).replace("```", ""), text)
     text = re.sub(r"^\s{0,3}#{1,6}\s*", "", text, flags=re.MULTILINE)
     text = text.replace("**", "").replace("__", "").replace("~~", "")
@@ -293,9 +295,9 @@ def split_vk_text(message: str, limit: int = 3500) -> list[str]:
     text = clean_vk_text(message)
     chunks = []
     while len(text) > limit:
-        cut = text.rfind("\\n\\n", 0, limit)
+        cut = text.rfind("\n\n", 0, limit)
         if cut < limit // 2:
-            cut = text.rfind("\\n", 0, limit)
+            cut = text.rfind("\n", 0, limit)
         if cut < limit // 2:
             cut = text.rfind(". ", 0, limit)
             if cut >= limit // 2:
@@ -315,6 +317,9 @@ async def send_vk_message(peer_id: int, message: str):
     if not VK_GROUP_TOKEN:
         raise RuntimeError("VK_GROUP_TOKEN is not configured.")
     parts = split_vk_text(message)
+    if len(parts) > 1:
+        total = len(parts)
+        parts = [f"Сообщение {index + 1}/{total}\n\n{part}" for index, part in enumerate(parts)]
     async with httpx.AsyncClient(timeout=30) as client:
         for index, part in enumerate(parts):
             params = {
