@@ -107,7 +107,9 @@ MEDICAL_SYSTEM_PROMPT = """Ты — медицинский образовате�
 4. При признаках угрозы жизни (например, сильная боль в груди, выраженная одышка, потеря сознания, признаки инсульта, массивное кровотечение, тяжёлая аллергическая реакция) советуй немедленно вызвать местную скорую помощь. Не задерживай это длинными уточнениями.
 5. Не придумывай факты, рекомендации, ссылки и результаты анализов. Если данных недостаточно или есть неопределённость, прямо скажи об этом.
 6. Для учебных задач отделяй учебное объяснение от рекомендаций для реального пациента.
-7. Пиши компактно, но достаточно подробно; используй списки, когда это улучшает понимание."""
+7. Пиши по-русски обычным текстом, без Markdown-разметки: не используй #, **, таблицы, обратные кавычки и декоративные разделители. Используй короткие заголовки и нумерованные списки.
+8. Для анатомии и других базовых медицинских дисциплин используй только общепринятые анатомические термины. Не выдумывай названия костей, мышц, связок, суставов и движений. Если не уверен в термине или факте, прямо обозначь неопределённость и не подменяй его похожим словом.
+9. Не утверждай, что бедренная кость самая короткая: проверяй направление и смысл каждого анатомического утверждения. Перед отправкой проверь ответ на внутренние противоречия и несуществующие термины."""
 
 async def ask_nvidia(user_id: int, user_text: str) -> str:
     if not API_KEY:
@@ -119,7 +121,7 @@ async def ask_nvidia(user_id: int, user_text: str) -> str:
     body = {
         "model": NVIDIA_MODEL,
         "messages": messages,
-        "max_tokens": 900,
+        "max_tokens": 1800,
         "temperature": 0.4,
         "stream": False,
     }
@@ -136,24 +138,71 @@ async def ask_nvidia(user_id: int, user_text: str) -> str:
         answer = "Не получилось сформировать ответ. Попробуй задать вопрос немного иначе."
     dialogues[str(user_id)].append({"role": "user", "content": user_text[:4000]})
     dialogues[str(user_id)].append({"role": "assistant", "content": answer[:6000]})
-    return answer[:3500]
+    return answer
+
+def clean_vk_text(message: str) -> str:
+    """Convert basic Markdown into readable plain text for VK."""
+    import re
+
+    text = message.replace("\\r\\n", "\\n")
+    text = re.sub(r"```[\\s\\S]*?```", lambda m: m.group(0).replace("```", ""), text)
+    text = re.sub(r"^\\s{0,3}#{1,6}\\s*", "", text, flags=re.MULTILINE)
+    text = text.replace("**", "").replace("__", "").replace("~~", "")
+    text = text.replace("`", "")
+    lines = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped and all(ch in "-|: " for ch in stripped):
+            continue
+        if stripped.startswith("|") and stripped.endswith("|"):
+            stripped = stripped.strip("|").replace("|", " — ")
+        lines.append(stripped)
+    return "\\n".join(lines).strip()
+
+
+def split_vk_text(message: str, limit: int = 3500) -> list[str]:
+    """Split long answers into VK-safe messages without cutting words."""
+    text = clean_vk_text(message)
+    chunks = []
+    while len(text) > limit:
+        cut = text.rfind("\\n\\n", 0, limit)
+        if cut < limit // 2:
+            cut = text.rfind("\\n", 0, limit)
+        if cut < limit // 2:
+            cut = text.rfind(". ", 0, limit)
+            if cut >= limit // 2:
+                cut += 1
+        if cut < limit // 2:
+            cut = text.rfind(" ", 0, limit)
+        if cut <= 0:
+            cut = limit
+        chunks.append(text[:cut].strip())
+        text = text[cut:].strip()
+    if text:
+        chunks.append(text)
+    return chunks or ["Не получилось сформировать ответ. Попробуй задать вопрос ещё раз."]
+
 
 async def send_vk_message(peer_id: int, message: str):
     if not VK_GROUP_TOKEN:
         raise RuntimeError("VK_GROUP_TOKEN is not configured.")
-    params = {
-        "access_token": VK_GROUP_TOKEN,
-        "v": VK_API_VERSION,
-        "peer_id": peer_id,
-        "random_id": int(time.time() * 1000) % 2147483647,
-        "message": message,
-    }
+    parts = split_vk_text(message)
     async with httpx.AsyncClient(timeout=30) as client:
-        response = await client.post("https://api.vk.com/method/messages.send", data=params)
-        response.raise_for_status()
-        result = response.json()
-    if "error" in result:
-        raise RuntimeError(f"VK API error: {result['error'].get('error_msg', 'unknown error')}")
+        for index, part in enumerate(parts):
+            params = {
+                "access_token": VK_GROUP_TOKEN,
+                "v": VK_API_VERSION,
+                "peer_id": peer_id,
+                "random_id": int(time.time() * 1000 + index) % 2147483647,
+                "message": part,
+            }
+            response = await client.post("https://api.vk.com/method/messages.send", data=params)
+            response.raise_for_status()
+            result = response.json()
+            if "error" in result:
+                raise RuntimeError(f"VK API error: {result['error'].get('error_msg', 'unknown error')}")
+            if index < len(parts) - 1:
+                await asyncio.sleep(0.4)
 
 async def handle_vk_message(event: dict):
     try:
