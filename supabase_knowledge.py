@@ -26,15 +26,15 @@ def _headers():
 
 
 def split_text(text: str, size: int = 1400, overlap: int = 180) -> list[str]:
-    text = re.sub(r"[ \\t]+", " ", text.replace("\\x00", " "))
-    text = re.sub(r"\\n{3,}", "\\n\\n", text).strip()
+    text = re.sub(r"[ \\t]+", " ", text.replace("\x00", " "))
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
     chunks = []
     start = 0
     while start < len(text):
         end = min(len(text), start + size)
         if end < len(text):
             boundary = max(
-                text.rfind("\\n", start, end),
+                text.rfind("\n", start, end),
                 text.rfind(". ", start, end),
                 text.rfind(" ", start, end),
             )
@@ -62,8 +62,8 @@ def extract_pdf(path: str) -> tuple[str, int]:
     for page_number, page in enumerate(reader.pages, start=1):
         content = (page.extract_text() or "").strip()
         if content:
-            pages.append(f"[Страница {page_number}]\\n{content}")
-    text = "\\n\\n".join(pages)
+            pages.append(f"[Страница {page_number}]\n{content}")
+    text = "\n\n".join(pages)
     if len(text.strip()) < 100:
         raise KnowledgeBaseError("Не удалось извлечь текст. Возможно, PDF состоит из сканов.")
     return text, len(reader.pages)
@@ -181,5 +181,5 @@ async def build_evidence_context(query: str) -> tuple[str, list[dict]]:
             value = item.get(key)
             if value not in (None, "", "unknown"):
                 meta += f" | {label}: {value}"
-        blocks.append(meta + "\\n" + item["content"])
-    return "\\n\\n".join(blocks), results
+        blocks.append(meta + "\n" + item["content"])
+    return "\n\n".join(blocks), results
