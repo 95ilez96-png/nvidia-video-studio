@@ -161,7 +161,13 @@ async def ask_nvidia(user_id: int, user_text: str) -> str:
     if not API_KEY:
         raise RuntimeError("NVIDIA_API_KEY is not configured.")
     history = list(dialogues[str(user_id)])
-    evidence, evidence_items = await build_evidence_context(user_text)
+    try:
+        evidence, evidence_items = await build_evidence_context(user_text)
+    except Exception as exc:
+        # Knowledge-base access must not prevent the assistant from answering.
+        # The answer will explicitly state that no verified database excerpts were available.
+        print(f"Medical knowledge lookup unavailable: {type(exc).__name__}")
+        evidence, evidence_items = "", []
     evidence_text = evidence if evidence else (
         "В базе знаний пока не найдено подходящих фрагментов. "
         "Не утверждай, что ответ подтверждён клиническими рекомендациями или учебными материалами."
