@@ -95,6 +95,8 @@ async def import_pdf_document(
     version: str = "",
     approved_date: str = "",
     status: str = "unknown",
+    registry_id: str = "",
+    age_group: str = "",
 ) -> dict:
     if source_type not in {"clinical", "education"}:
         raise KnowledgeBaseError("source_type must be clinical or education.")
@@ -110,6 +112,8 @@ async def import_pdf_document(
             "version": version.strip(),
             "approved_date": approved_date.strip(),
             "status": status.strip() or "unknown",
+            "registry_id": registry_id.strip(),
+            "age_group": age_group.strip(),
             "language": "ru",
         }],
         params={"select": "id,title"},
