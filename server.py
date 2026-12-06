@@ -1,10 +1,23 @@
+import asyncio
 import os
+import time
+from collections import defaultdict, deque
+
 import httpx
 from mcp.server.fastmcp import FastMCP
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import PlainTextResponse
+from starlette.routing import Mount, Route
 
 BASE_URL = os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1").rstrip("/")
 API_KEY = os.getenv("NVIDIA_API_KEY", "")
 PORT = int(os.getenv("PORT", "8000"))
+VK_GROUP_TOKEN = os.getenv("VK_GROUP_TOKEN", "")
+VK_CONFIRMATION_CODE = os.getenv("VK_CONFIRMATION_CODE", "")
+VK_CALLBACK_SECRET = os.getenv("VK_CALLBACK_SECRET", "")
+NVIDIA_MODEL = os.getenv("NVIDIA_MODEL", "poolside/laguna-xs-2.1")
+VK_API_VERSION = "5.199"
 
 mcp = FastMCP(
     "NVIDIA Video Studio",
@@ -52,9 +65,10 @@ async def nvidia_chat(model: str, prompt: str, max_tokens: int = 700) -> dict:
         )
         response.raise_for_status()
         payload = response.json()
+    message = payload.get("choices", [{}])[0].get("message", {})
     return {
         "model": payload.get("model", model),
-        "response": payload.get("choices", [{}])[0].get("message", {}).get("content", ""),
+        "response": message.get("content") or "",
         "usage": payload.get("usage", {}),
     }
 
@@ -78,5 +92,127 @@ async def nvidia_video_capabilities() -> dict:
         ),
     }
 
+# Short-lived in-memory conversation context. It is cleared when the Render instance restarts.
+dialogues = defaultdict(lambda: deque(maxlen=12))
+seen_events = {}
+last_user_message = {}
+MIN_MESSAGE_INTERVAL = 2.0
+
+MEDICAL_SYSTEM_PROMPT = """Ты — медицинский образовательный ИИ-помощник в сообщениях ВКонтакте. Отвечай по-русски, понятно, структурированно и по существу. Помогай изучать анатомию, физиологию, патологию, фармакологию, пропедевтику, клинические дисциплины, разбирать учебные клинические задачи и объяснять медицинские термины.
+
+Правила безопасности:
+1. Не выдавай себя за врача и не утверждай, что поставил диагноз. Не заменяй очный осмотр.
+2. При вопросах о реальных симптомах сначала уточняй важные обстоятельства, если без них ответ небезопасен. Объясняй возможные причины как варианты, а не как установленный диагноз.
+3. Не назначай персональное лечение, рецептурные препараты или индивидуальные дозировки. Можно объяснять общие принципы и указывать, что выбор терапии делает врач.
+4. При признаках угрозы жизни (например, сильная боль в груди, выраженная одышка, потеря сознания, признаки инсульта, массивное кровотечение, тяжёлая аллергическая реакция) советуй немедленно вызвать местную скорую помощь. Не задерживай это длинными уточнениями.
+5. Не придумывай факты, рекомендации, ссылки и результаты анализов. Если данных недостаточно или есть неопределённость, прямо скажи об этом.
+6. Для учебных задач отделяй учебное объяснение от рекомендаций для реального пациента.
+7. Пиши компактно, но достаточно подробно; используй списки, когда это улучшает понимание."""
+
+async def ask_nvidia(user_id: int, user_text: str) -> str:
+    if not API_KEY:
+        raise RuntimeError("NVIDIA_API_KEY is not configured.")
+    history = list(dialogues[str(user_id)])
+    messages = [{"role": "system", "content": MEDICAL_SYSTEM_PROMPT}]
+    messages.extend(history)
+    messages.append({"role": "user", "content": user_text})
+    body = {
+        "model": NVIDIA_MODEL,
+        "messages": messages,
+        "max_tokens": 900,
+        "temperature": 0.4,
+        "stream": False,
+    }
+    async with httpx.AsyncClient(timeout=150) as client:
+        response = await client.post(
+            f"{BASE_URL}/chat/completions",
+            headers=auth_headers(),
+            json=body,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    answer = payload.get("choices", [{}])[0].get("message", {}).get("content")
+    if not isinstance(answer, str) or not answer.strip():
+        answer = "Не получилось сформировать ответ. Попробуй задать вопрос немного иначе."
+    dialogues[str(user_id)].append({"role": "user", "content": user_text[:4000]})
+    dialogues[str(user_id)].append({"role": "assistant", "content": answer[:6000]})
+    return answer[:3500]
+
+async def send_vk_message(peer_id: int, message: str):
+    if not VK_GROUP_TOKEN:
+        raise RuntimeError("VK_GROUP_TOKEN is not configured.")
+    params = {
+        "access_token": VK_GROUP_TOKEN,
+        "v": VK_API_VERSION,
+        "peer_id": peer_id,
+        "random_id": int(time.time() * 1000) % 2147483647,
+        "message": message,
+    }
+    async with httpx.AsyncClient(timeout=30) as client:
+        response = await client.post("https://api.vk.com/method/messages.send", data=params)
+        response.raise_for_status()
+        result = response.json()
+    if "error" in result:
+        raise RuntimeError(f"VK API error: {result['error'].get('error_msg', 'unknown error')}")
+
+async def handle_vk_message(event: dict):
+    try:
+        message = event.get("object", {}).get("message", {})
+        peer_id = message.get("peer_id")
+        from_id = message.get("from_id")
+        text = (message.get("text") or "").strip()
+        if not peer_id or not from_id or from_id < 0 or not text:
+            return
+        now = time.monotonic()
+        previous = last_user_message.get(str(from_id), 0)
+        if now - previous < MIN_MESSAGE_INTERVAL:
+            return
+        last_user_message[str(from_id)] = now
+        answer = await ask_nvidia(from_id, text)
+        await send_vk_message(peer_id, answer)
+    except Exception:
+        # Avoid exposing tokens, provider responses, or private message contents in logs.
+        print("VK message processing failed.")
+
+async def vk_callback(request: Request):
+    try:
+        event = await request.json()
+    except Exception:
+        return PlainTextResponse("bad request", status_code=400)
+
+    if VK_CALLBACK_SECRET:
+        supplied_secret = event.get("secret", "")
+        if supplied_secret != VK_CALLBACK_SECRET:
+            return PlainTextResponse("forbidden", status_code=403)
+
+    event_type = event.get("type")
+    if event_type == "confirmation":
+        if not VK_CONFIRMATION_CODE:
+            return PlainTextResponse("VK_CONFIRMATION_CODE is not configured", status_code=500)
+        return PlainTextResponse(VK_CONFIRMATION_CODE)
+
+    if event_type == "message_new":
+        event_id = event.get("event_id")
+        now = time.time()
+        # Keep a small deduplication cache because VK may retry callback delivery.
+        for key, timestamp in list(seen_events.items()):
+            if now - timestamp > 600:
+                seen_events.pop(key, None)
+        if event_id and event_id in seen_events:
+            return PlainTextResponse("ok")
+        if event_id:
+            seen_events[event_id] = now
+        asyncio.create_task(handle_vk_message(event))
+
+    return PlainTextResponse("ok")
+
+app = Starlette(
+    routes=[
+        Route("/vk/callback", vk_callback, methods=["POST"]),
+        Mount("/mcp", app=mcp.streamable_http_app()),
+    ]
+)
+
 if __name__ == "__main__":
-    mcp.run(transport="streamable-http")
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=PORT)
