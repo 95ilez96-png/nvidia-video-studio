@@ -97,35 +97,37 @@ async def discover_urls(client: httpx.AsyncClient) -> list[str]:
 
 
 def parse_card(url: str, text: str) -> dict | None:
-    title_match = re.search(r"(?m)(?:^| )([^|]{3,180}?) — клинические рекомендации", text, re.I)
-    title = title_match.group(1).strip(" —") if title_match else ""
+    title_match = re.search(r"^(.{3,180}?)\s*[—-]\s*клиническая рекомендация", text, re.I)
+    title = title_match.group(1).strip(" «»\"") if title_match else ""
     if not title:
-        m = re.search(r"Клиническая рекомендация [«\"]([^»\"]+)[»\"]", text, re.I)
-        title = m.group(1).strip() if m else ""
-    id_match = re.search(r"(?:идентификатор в рубрикаторе|идентификатор документа)\s*[:—-]?\s*(\d{1,5})", text, re.I)
-    version_match = re.search(r"(?:версия документа|версия)\s*[:—-]?\s*(\d{1,3})\b", text, re.I)
-    year_match = re.search(r"(?:год пересмотра|год утверждения\s*/\s*пересмотра)\s*[:—-]?\s*((?:19|20)\d{2})", text, re.I)
-    age_match = re.search(r"(?:возрастная категория|пациент(?:ы|ов))\s*[:—-]?\s*(взросл\w*|дет\w*|взросл\w* и дет\w*)", text, re.I)
-    publisher_match = re.search(r"(?:разработчик|организация-разработчик)\s*[:—-]?\s*(.{5,220}?)(?:\s+(?:год|статус|профиль|объём|объем)\b|$)", text, re.I)
-    applied = bool(re.search(r"(?:рекомендация применяется|статус\s*[:—-]?\s*одобрена|статус\s*[:—-]?\s*действует)", text, re.I))
-    archived = bool(re.search(r"архивн\w*|не применяется|заменена новой версией", text, re.I))
-    if not all((title, id_match, version_match, year_match, age_match)) or not applied or archived:
+        title = text[:180].strip()
+    id_match = re.search(r"идентификатор в рубрикаторе\s*[—:–-]\s*(\d{1,5})", text, re.I)
+    version_match = re.search(r"версия\s*(\d{1,3})\b", text, re.I)
+    year_match = re.search(r"год пересмотра\s*[—:–-]\s*((?:19|20)\d{2})", text, re.I)
+    age_match = re.search(r"распространяется на\s+(.{2,100}?)(?:;|,|\. |разработан|год пересмотра)", text, re.I)
+    if not age_match:
+        age_match = re.search(r"(взрослые(?: и дети)?|дети)\b", text, re.I)
+    if not all((title, id_match, version_match, year_match, age_match)):
         return None
     age = age_match.group(1).lower()
-    if "дет" in age and "взросл" not in age:
-        age = "Дети"
-    elif "дет" in age:
-        age = "Взрослые и дети"
+    has_adults, has_children = "взросл" in age, "дет" in age
+    if has_adults and has_children:
+        age_group = "Взрослые и дети"
+    elif has_children:
+        age_group = "Дети"
+    elif has_adults:
+        age_group = "Взрослые"
     else:
-        age = "Взрослые"
-    publisher = publisher_match.group(1).strip(" .—-") if publisher_match else "Не указан в карточке каталога"
+        return None
+    publisher_match = re.search(r"разработан профессиональным сообществом\s*[:—-]?\s*(.{5,500}?)(?:;|,\s*год пересмотра)", text, re.I)
+    publisher = publisher_match.group(1).strip(" .—-") if publisher_match else "Не указан в карточке"
     return {
         "id": id_match.group(1),
         "version": version_match.group(1),
         "title": title,
-        "status": "Применяется",
+        "status": "Действует (по независимому каталогу; проверить в официальном реестре)",
         "year": year_match.group(1),
-        "age_group": age,
+        "age_group": age_group,
         "publisher": publisher,
         "source_url": url,
     }
