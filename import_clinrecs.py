@@ -56,7 +56,7 @@ class TextExtractor(HTMLParser):
 def page_text(html: str) -> str:
     parser = TextExtractor()
     parser.feed(html)
-    return re.sub(r"\\s+", " ", " ".join(parser.parts))
+    return re.sub(r"\s+", " ", " ".join(parser.parts))
 
 
 async def discover_urls(client: httpx.AsyncClient) -> list[str]:
