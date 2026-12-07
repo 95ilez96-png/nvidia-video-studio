@@ -16,6 +16,7 @@ apicr.minzdrav.gov.ru. Перед клиническим применением 
 import argparse
 import asyncio
 import json
+import os
 import re
 import tempfile
 import xml.etree.ElementTree as ET
@@ -130,6 +131,19 @@ def parse_card(url: str, text: str) -> dict | None:
     }
 
 
+async def already_imported(client: httpx.AsyncClient, doc_id: str, version: str) -> bool:
+    base = os.getenv("SUPABASE_URL", "").rstrip("/")
+    key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
+    if not base or not key:
+        raise RuntimeError("SUPABASE_URL или SUPABASE_SERVICE_ROLE_KEY не настроен")
+    response = await client.get(
+        f"{base}/rest/v1/medical_documents",
+        headers={"apikey": key, "Authorization": f"Bearer {key}"},
+        params={"select": "id", "source_type": "eq.clinical", "registry_id": f"eq.{doc_id}", "version": f"eq.{version}", "limit": "1"},
+    )
+    response.raise_for_status()
+    return bool(response.json())
+
 async def download_pdf(client: httpx.AsyncClient, doc_id: str, version: str) -> bytes:
     response = await client.get(
         API_URL,
@@ -187,6 +201,9 @@ async def main():
             doc_id, version = item["id"], item["version"]
             source_url = item["source_url"]
             try:
+                if await already_imported(client, doc_id, version):
+                    print(json.dumps({"id": doc_id, "version": version, "skipped": "already imported"}, ensure_ascii=False))
+                    continue
                 pdf = await download_pdf(client, doc_id, version)
                 with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
                     tmp.write(pdf)
