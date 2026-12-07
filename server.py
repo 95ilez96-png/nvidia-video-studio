@@ -1,5 +1,6 @@
 import asyncio
 import os
+import sys
 import time
 from collections import defaultdict, deque
 
@@ -337,6 +338,45 @@ async def send_vk_message(peer_id: int, message: str):
             if index < len(parts) - 1:
                 await asyncio.sleep(0.4)
 
+
+async def is_vk_group_manager(group_id: int, user_id: int) -> bool:
+    if not VK_GROUP_TOKEN or not group_id:
+        return False
+    async with httpx.AsyncClient(timeout=20) as client:
+        response = await client.get(
+            "https://api.vk.com/method/groups.getMembers",
+            params={"access_token": VK_GROUP_TOKEN, "v": VK_API_VERSION,
+                    "group_id": group_id, "filter": "managers", "count": 1000},
+        )
+        response.raise_for_status()
+        payload = response.json()
+    if "error" in payload:
+        print("VK manager verification failed.")
+        return False
+    return user_id in payload.get("response", {}).get("items", [])
+
+
+async def run_clinical_import(peer_id: int, limit: int = 20):
+    try:
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "import_clinrecs.py", "--import", "--limit", str(limit),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        )
+        output, _ = await asyncio.wait_for(process.communicate(), timeout=3600)
+        tail = (output or b"").decode("utf-8", errors="replace")[-2500:]
+        if process.returncode == 0:
+            await send_vk_message(peer_id, "Импорт завершён. Отчёт:\n" + (tail or "Нет вывода"))
+        else:
+            await send_vk_message(peer_id, "Импорт завершился с ошибкой. Последние строки:\n" + (tail or "Подробности отсутствуют"))
+    except asyncio.TimeoutError:
+        await send_vk_message(peer_id, "Импорт превысил лимит времени. Проверьте логи Render.")
+    except Exception:
+        print("Clinical recommendation import failed.")
+        try:
+            await send_vk_message(peer_id, "Не удалось выполнить импорт. Проверьте настройки Supabase и логи Render.")
+        except Exception:
+            pass
+
 async def handle_vk_message(event: dict):
     try:
         message = event.get("object", {}).get("message", {})
@@ -344,6 +384,14 @@ async def handle_vk_message(event: dict):
         from_id = message.get("from_id")
         text = (message.get("text") or "").strip()
         if not peer_id or not from_id or from_id < 0 or not text:
+            return
+        command = text.casefold().strip()
+        if command in {"импорт кр", "загрузить кр", "обновить клинические рекомендации"}:
+            if not await is_vk_group_manager(event.get("group_id"), from_id):
+                await send_vk_message(peer_id, "Эта команда доступна только администраторам сообщества.")
+                return
+            await send_vk_message(peer_id, "Запускаю импорт клинических рекомендаций партиями до 20 документов. По завершении пришлю отчёт.")
+            asyncio.create_task(run_clinical_import(peer_id, 20))
             return
         now = time.monotonic()
         previous = last_user_message.get(str(from_id), 0)
