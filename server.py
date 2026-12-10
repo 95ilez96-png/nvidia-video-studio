@@ -14,6 +14,9 @@ from starlette.routing import Mount, Route
 
 BASE_URL = os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1").rstrip("/")
 API_KEY = os.getenv("NVIDIA_API_KEY", "")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-6.2-sol")
 PORT = int(os.getenv("PORT", "8000"))
 VK_GROUP_TOKEN = os.getenv("VK_GROUP_TOKEN", "")
 VK_CONFIRMATION_CODE = os.getenv("VK_CONFIRMATION_CODE", "")
@@ -173,15 +176,47 @@ def use_multi_agent_panel(user_text: str) -> bool:
     )
 
 
-async def ask_nvidia(user_id: int, user_text: str) -> str:
-    if not API_KEY:
-        raise RuntimeError("NVIDIA_API_KEY is not configured.")
+async def call_openai_model(instructions: str, input_text: str, max_output_tokens: int = 2400) -> str:
+    """Call the OpenAI Responses API. OpenAI is the primary answer writer."""
+    if not OPENAI_API_KEY:
+        raise RuntimeError("OPENAI_API_KEY is not configured.")
+    body = {
+        "model": OPENAI_MODEL,
+        "instructions": instructions,
+        "input": input_text,
+        "max_output_tokens": max_output_tokens,
+    }
+    headers = {
+        "Authorization": f"Bearer {OPENAI_API_KEY}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    async with httpx.AsyncClient(timeout=180) as client:
+        response = await client.post(
+            f"{OPENAI_BASE_URL}/responses",
+            headers=headers,
+            json=body,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    # Responses API returns text in output[].content[].text.
+    parts = []
+    for item in payload.get("output", []):
+        if item.get("type") == "message":
+            for part in item.get("content", []):
+                if part.get("type") == "output_text" and isinstance(part.get("text"), str):
+                    parts.append(part["text"])
+    answer = "\n".join(parts).strip()
+    if not answer:
+        raise RuntimeError("OpenAI returned an empty response.")
+    return answer
+
+
+async def ask_assistant(user_id: int, user_text: str) -> str:
     history = list(dialogues[str(user_id)])
     try:
         evidence, evidence_items = await build_evidence_context(user_text)
     except Exception as exc:
-        # Knowledge-base access must not prevent the assistant from answering.
-        # The answer will explicitly state that no verified database excerpts were available.
         print(f"Medical knowledge lookup unavailable: {type(exc).__name__}")
         evidence, evidence_items = "", []
     evidence_text = evidence if evidence else (
@@ -198,15 +233,9 @@ async def ask_nvidia(user_id: int, user_text: str) -> str:
         f"Фрагменты медицинской базы:\n{evidence_text}"
     )
 
-    # Простые определения и короткие вопросы обслуживает одна модель.
-    # Сложные медицинские и клинические вопросы проходят панель 3+1.
-    if not use_multi_agent_panel(user_text):
-        messages = [
-            {"role": "system", "content": MEDICAL_SYSTEM_PROMPT},
-            {"role": "user", "content": shared_context},
-        ]
-        answer = await call_nvidia_model(NVIDIA_MODEL, messages, 2400)
-    else:
+    # NVIDIA is the supporting expert panel. ChatGPT remains the final author.
+    panel_text = ""
+    if use_multi_agent_panel(user_text) and API_KEY:
         agents = [
             (
                 "Клинический эксперт",
@@ -232,40 +261,37 @@ async def ask_nvidia(user_id: int, user_text: str) -> str:
                 {"role": "user", "content": shared_context},
             ]
             result = await call_nvidia_model(model, messages, 1200)
-            return {"role": role, "model": model, "answer": result}
+            return f"Роль: {role}\nВывод:\n{result}"
 
-        agent_results = await asyncio.gather(
+        results = await asyncio.gather(
             *(run_agent(role, model, instruction) for role, model, instruction in agents),
             return_exceptions=True,
         )
-        successful = [
-            item for item in agent_results
-            if isinstance(item, dict) and item.get("answer")
-        ]
-        if not successful:
-            raise RuntimeError("All medical analysis agents failed.")
+        panel_text = "\n\n".join(item for item in results if isinstance(item, str) and item.strip())
+        if not panel_text:
+            panel_text = "Вспомогательная панель NVIDIA не смогла завершить анализ. Дай ответ самостоятельно и обозначь неопределённость."
 
-        panel_text = "\n\n".join(
-            f"Роль: {item['role']}\nМодель: {item['model']}\nВывод:\n{item['answer']}"
-            for item in successful
-        )
-        failures = len(agents) - len(successful)
-        synthesis_instruction = (
-            "Ты — главный медицинский редактор. Сведи независимые заключения в один точный ответ. "
-            "Сначала разреши расхождения по предоставленным источникам, а не голосованием моделей. "
-            "Клинические рекомендации имеют приоритет для клинической тактики; учебные материалы "
-            "используй для объяснения. Если источники или мнения расходятся, явно укажи это. "
-            "Не выдумывай ссылки, даты, версии и факты. Соблюдай все правила медицинской безопасности. "
-            "Если часть агентов не ответила, не скрывай неопределённость. "
-            f"Успешно завершили анализ {len(successful)} из 3 агентов; ошибок: {failures}."
-        )
+    instructions = MEDICAL_SYSTEM_PROMPT + (
+        "\n\nТы — основная модель-автор ответа. NVIDIA может передавать вспомогательные экспертные замечания, "
+        "но не копируй их без проверки. Сверяй выводы с фрагментами базы знаний. "
+        "Клинические рекомендации используй для клинической тактики, учебные материалы — для объяснения. "
+        "Не выдумывай источники, версии, даты и факты. При расхождениях или недостатке данных прямо укажи ограничения."
+    )
+    full_input = shared_context
+    if panel_text:
+        full_input += "\n\nВспомогательный анализ NVIDIA (проверь его критически):\n" + panel_text
+
+    if OPENAI_API_KEY:
+        answer = await call_openai_model(instructions, full_input, 3000 if panel_text else 2400)
+    else:
+        # Safe transition mode: keep the existing bot operational until the owner adds an OpenAI API key.
+        if not API_KEY:
+            raise RuntimeError("Neither OPENAI_API_KEY nor NVIDIA_API_KEY is configured.")
         messages = [
             {"role": "system", "content": MEDICAL_SYSTEM_PROMPT},
-            {"role": "system", "content": synthesis_instruction},
-            {"role": "user", "content": shared_context + "\n\nРезультаты независимого анализа:\n" + panel_text},
+            {"role": "user", "content": full_input},
         ]
-        synthesis_model = os.getenv("NVIDIA_MODEL_SYNTHESIS", NVIDIA_MODEL)
-        answer = await call_nvidia_model(synthesis_model, messages, 2600)
+        answer = await call_nvidia_model(NVIDIA_MODEL, messages, 2400)
 
     dialogues[str(user_id)].append({"role": "user", "content": user_text[:4000]})
     dialogues[str(user_id)].append({"role": "assistant", "content": answer[:6000]})
@@ -412,7 +438,7 @@ async def handle_vk_message(event: dict):
         if now - previous < MIN_MESSAGE_INTERVAL:
             return
         last_user_message[str(from_id)] = now
-        answer = await ask_nvidia(from_id, text)
+        answer = await ask_assistant(from_id, text)
         await send_vk_message(peer_id, answer)
     except Exception:
         # Avoid exposing tokens, provider responses, or private message contents in logs.
