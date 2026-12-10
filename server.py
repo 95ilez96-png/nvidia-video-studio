@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import logging
 import os
 import sys
@@ -180,8 +181,8 @@ def use_multi_agent_panel(user_text: str) -> bool:
     )
 
 
-async def call_openai_model(instructions: str, input_text: str, max_output_tokens: int = 2400) -> str:
-    """Call the OpenAI Responses API. OpenAI is the primary answer writer."""
+async def call_openai_model(instructions: str, input_text, max_output_tokens: int = 2400) -> str:
+    """Call the OpenAI Responses API. input_text may include image content blocks."""
     if not OPENAI_API_KEY:
         raise RuntimeError("OPENAI_API_KEY is not configured.")
     body = {
@@ -216,7 +217,7 @@ async def call_openai_model(instructions: str, input_text: str, max_output_token
     return answer
 
 
-async def ask_assistant(user_id: int, user_text: str) -> str:
+async def ask_assistant(user_id: int, user_text: str, image_data_urls: list[str] | None = None) -> str:
     history = list(dialogues[str(user_id)])
     try:
         evidence, evidence_items = await build_evidence_context(user_text)
@@ -286,7 +287,14 @@ async def ask_assistant(user_id: int, user_text: str) -> str:
         full_input += "\n\nВспомогательный анализ NVIDIA (проверь его критически):\n" + panel_text
 
     if OPENAI_API_KEY:
-        answer = await call_openai_model(instructions, full_input, 3000 if panel_text else 2400)
+        openai_input = [{"type": "input_text", "text": full_input}]
+        for image_url in (image_data_urls or []):
+            openai_input.append({"type": "input_image", "image_url": image_url, "detail": "high"})
+        answer = await call_openai_model(
+            instructions,
+            openai_input if image_data_urls else full_input,
+            3000 if panel_text else 2400,
+        )
     else:
         # Safe transition mode: keep the existing bot operational until the owner adds an OpenAI API key.
         if not API_KEY:
@@ -421,13 +429,63 @@ async def run_clinical_import(peer_id: int, limit: int = 20):
         except Exception:
             pass
 
+def get_vk_photo_urls(message: dict, max_photos: int = 4) -> list[str]:
+    """Extract the largest available image URL from VK photo attachments."""
+    urls = []
+    for attachment in message.get("attachments", []) or []:
+        if attachment.get("type") != "photo":
+            continue
+        photo = attachment.get("photo") or {}
+        sizes = photo.get("sizes") or []
+        candidates = [
+            item for item in sizes
+            if isinstance(item, dict) and isinstance(item.get("url"), str)
+            and item["url"].startswith("https://")
+        ]
+        if candidates:
+            largest = max(candidates, key=lambda item: item.get("width", 0) * item.get("height", 0))
+            urls.append(largest["url"])
+        if len(urls) >= max_photos:
+            break
+    return urls
+
+
+async def download_vk_images(urls: list[str], max_bytes: int = 8 * 1024 * 1024) -> list[str]:
+    """Download a small number of VK images and convert them to OpenAI-compatible data URLs."""
+    images = []
+    async with httpx.AsyncClient(timeout=40, follow_redirects=True) as client:
+        for url in urls[:4]:
+            response = await client.get(url)
+            response.raise_for_status()
+            content = response.content
+            if not content or len(content) > max_bytes:
+                continue
+            content_type = response.headers.get("content-type", "").split(";")[0].lower()
+            if content_type not in {"image/jpeg", "image/png", "image/webp", "image/gif"}:
+                path = url.split("?", 1)[0].lower()
+                if path.endswith(".png"):
+                    content_type = "image/png"
+                elif path.endswith(".webp"):
+                    content_type = "image/webp"
+                elif path.endswith(".gif"):
+                    content_type = "image/gif"
+                else:
+                    content_type = "image/jpeg"
+            encoded = base64.b64encode(content).decode("ascii")
+            images.append(f"data:{content_type};base64,{encoded}")
+    return images
+
+
 async def handle_vk_message(event: dict):
+    peer_id = None
+    acknowledged = False
     try:
         message = event.get("object", {}).get("message", {})
         peer_id = message.get("peer_id")
         from_id = message.get("from_id")
         text = (message.get("text") or "").strip()
-        if not peer_id or not from_id or from_id < 0 or not text:
+        photo_urls = get_vk_photo_urls(message)
+        if not peer_id or not from_id or from_id < 0 or (not text and not photo_urls):
             return
         command = text.casefold().strip()
         if command in {"импорт кр", "загрузить кр", "обновить клинические рекомендации"}:
@@ -442,11 +500,30 @@ async def handle_vk_message(event: dict):
         if now - previous < MIN_MESSAGE_INTERVAL:
             return
         last_user_message[str(from_id)] = now
-        answer = await ask_assistant(from_id, text)
+
+        acknowledgement = (
+            "Фото получил, изучаю задание и готовлю решение. Скоро пришлю ответ."
+            if photo_urls else
+            "Получил сообщение, готовлю ответ. Скоро вернусь с результатом."
+        )
+        await send_vk_message(peer_id, acknowledgement)
+        acknowledged = True
+
+        image_data_urls = await download_vk_images(photo_urls) if photo_urls else []
+        if photo_urls and not image_data_urls:
+            await send_vk_message(peer_id, "Не удалось прочитать прикреплённое фото. Попробуй отправить его ещё раз в формате JPG или PNG.")
+            return
+
+        answer = await ask_assistant(from_id, text or "Реши задачу на прикреплённом изображении. Сначала внимательно распознай условие, затем дай ответ с объяснением.", image_data_urls)
         await send_vk_message(peer_id, answer)
-    except Exception:
-        # Avoid exposing tokens, provider responses, or private message contents in logs.
-        print("VK message processing failed.")
+    except Exception as exc:
+        # Do not log message contents, credentials, or provider response bodies.
+        print(f"VK message processing failed: {type(exc).__name__}")
+        if peer_id and acknowledged:
+            try:
+                await send_vk_message(peer_id, "Не удалось подготовить ответ из-за технической ошибки. Попробуй повторить запрос чуть позже.")
+            except Exception:
+                print("VK error notification failed.")
 
 async def vk_callback(request: Request):
     try:
