@@ -1,10 +1,9 @@
-"""Автоматическое обнаружение и импорт действующих клинических рекомендаций.
+"""Автоматическое обнаружение и импорт клинических рекомендаций.
 
-Источник метаданных: независимый справочный каталог minzdrav.clinirec.ru,
-который заявляет ежедневную синхронизацию с официальным рубрикатором.
-Юридически значимый источник и PDF: официальный cr.minzdrav.gov.ru /
-apicr.minzdrav.gov.ru. Перед клиническим применением проверяйте карточку
-в официальном рубрикаторе.
+Источник метаданных: независимый справочный каталог minzdrav.clinirec.ru.
+Юридически значимый источник документов: официальный cr.minzdrav.gov.ru.
+Перед клиническим применением проверяйте актуальность версии в официальном
+рубрикаторе Минздрава России.
 
 Запуск:
   python import_clinrecs.py --discover-only
@@ -22,17 +21,24 @@ import tempfile
 import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urljoin
 
 import httpx
 from supabase_knowledge import import_pdf_document
 
 CATALOG = "https://minzdrav.clinirec.ru"
-SITEMAPS = (f"{CATALOG}/wp-sitemap-posts-kr-1.xml", f"{CATALOG}/sitemap_index.xml", f"{CATALOG}/wp-sitemap.xml")
+SITEMAPS = (
+    f"{CATALOG}/wp-sitemap-posts-kr-1.xml",
+    f"{CATALOG}/wp-sitemap-posts-post-1.xml",
+    f"{CATALOG}/wp-sitemap-posts-page-1.xml",
+    f"{CATALOG}/sitemap_index.xml",
+    f"{CATALOG}/wp-sitemap.xml",
+    f"{CATALOG}/sitemap.xml",
+)
 API_URL = "https://apicr.minzdrav.gov.ru/API.ashx"
 MAX_DOCUMENTS_PER_RUN = 20
 DELAY_SECONDS = 0.7
-USER_AGENT = "MedicalKnowledgeImporter/1.1 (+metadata verification)"
+USER_AGENT = "Mozilla/5.0 (compatible; MedicalKnowledgeImporter/1.2)"
 
 
 class TextExtractor(HTMLParser):
@@ -54,46 +60,135 @@ class TextExtractor(HTMLParser):
             self.parts.append(data.strip())
 
 
+class LinkExtractor(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.links = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "a":
+            href = dict(attrs).get("href")
+            if href:
+                self.links.append(href)
+
+
 def page_text(html: str) -> str:
     parser = TextExtractor()
     parser.feed(html)
     return re.sub(r"\s+", " ", " ".join(parser.parts))
 
 
+def is_catalog_card(url: str) -> bool:
+    parsed = urlparse(url)
+    return parsed.netloc == urlparse(CATALOG).netloc and (
+        "/kr/" in parsed.path or "/klinichesk" in parsed.path.lower()
+    )
+
+
 async def discover_urls(client: httpx.AsyncClient) -> list[str]:
-    for sitemap in SITEMAPS:
+    errors = []
+
+    # 1. Sitemap locations, including those advertised by robots.txt.
+    sitemap_candidates = list(SITEMAPS)
+    try:
+        robots = await client.get(f"{CATALOG}/robots.txt")
+        if robots.status_code == 200:
+            for line in robots.text.splitlines():
+                if line.lower().startswith("sitemap:"):
+                    sitemap_candidates.append(line.split(":", 1)[1].strip())
+    except Exception as exc:
+        errors.append(f"robots.txt: {type(exc).__name__}")
+
+    for sitemap in dict.fromkeys(sitemap_candidates):
         try:
             response = await client.get(sitemap)
-            if response.status_code != 200 or "<" not in response.text[:100]:
-                continue
+            response.raise_for_status()
             root = ET.fromstring(response.content)
-            urls = []
-            for node in root.iter():
-                if node.tag.endswith("loc") and node.text:
-                    url = node.text.strip()
-                    if urlparse(url).netloc == urlparse(CATALOG).netloc and "/kr/" in url:
-                        urls.append(url)
+            locs = [
+                n.text.strip() for n in root.iter()
+                if n.tag.endswith("loc") and n.text
+            ]
+            urls = [u for u in locs if is_catalog_card(u)]
             if urls:
                 return sorted(set(urls))
-            # Sitemap index: follow child sitemap files.
-            children = [n.text.strip() for n in root.iter() if n.tag.endswith("loc") and n.text]
-            for child in children:
+
+            # Sitemap index: inspect child maps and collect card URLs.
+            for child in locs:
                 if urlparse(child).netloc != urlparse(CATALOG).netloc:
                     continue
                 try:
                     sub = await client.get(child)
+                    sub.raise_for_status()
                     subroot = ET.fromstring(sub.content)
                     urls.extend(
                         n.text.strip() for n in subroot.iter()
-                        if n.tag.endswith("loc") and n.text and "/kr/" in n.text
+                        if n.tag.endswith("loc") and n.text and is_catalog_card(n.text.strip())
                     )
-                except Exception:
-                    continue
+                except Exception as exc:
+                    errors.append(f"child sitemap {urlparse(child).path}: {type(exc).__name__}")
             if urls:
                 return sorted(set(urls))
-        except Exception:
-            continue
-    raise RuntimeError("Не удалось получить sitemap каталога. Импорт остановлен без загрузки документов.")
+        except Exception as exc:
+            errors.append(f"{urlparse(sitemap).path}: {type(exc).__name__}")
+
+    # 2. WordPress REST API: detect the public post type instead of assuming
+    # a fixed sitemap slug. Fetch every page of that type.
+    try:
+        types_response = await client.get(f"{CATALOG}/wp-json/wp/v2/types")
+        types_response.raise_for_status()
+        types_data = types_response.json()
+        rest_bases = []
+        for key, info in types_data.items():
+            rest_base = info.get("rest_base")
+            if rest_base and (
+                "kr" in key.lower() or "kr" in rest_base.lower()
+                or "recommend" in key.lower() or "recommend" in rest_base.lower()
+            ):
+                rest_bases.append(rest_base)
+        for rest_base in dict.fromkeys(rest_bases):
+            api_urls = []
+            for page in range(1, 51):
+                response = await client.get(
+                    f"{CATALOG}/wp-json/wp/v2/{rest_base}",
+                    params={"per_page": 100, "page": page, "_fields": "link"},
+                )
+                if response.status_code == 400 and page > 1:
+                    break
+                response.raise_for_status()
+                items = response.json()
+                if not isinstance(items, list) or not items:
+                    break
+                api_urls.extend(
+                    item["link"] for item in items
+                    if isinstance(item, dict) and item.get("link") and is_catalog_card(item["link"])
+                )
+                if len(items) < 100:
+                    break
+            if api_urls:
+                return sorted(set(api_urls))
+    except Exception as exc:
+        errors.append(f"WordPress REST API: {type(exc).__name__}")
+
+    # 3. Crawl links from the catalogue homepage as a last non-invasive fallback.
+    try:
+        home = await client.get(CATALOG)
+        home.raise_for_status()
+        parser = LinkExtractor()
+        parser.feed(home.text)
+        urls = {
+            urljoin(CATALOG, href) for href in parser.links
+            if is_catalog_card(urljoin(CATALOG, href))
+        }
+        if urls:
+            return sorted(urls)
+    except Exception as exc:
+        errors.append(f"homepage: {type(exc).__name__}")
+
+    detail = "; ".join(errors[-8:]) or "источники не вернули ссылок"
+    raise RuntimeError(
+        "Не удалось обнаружить карточки клинических рекомендаций. "
+        f"Проверены sitemap, WordPress REST API и главная страница. Диагностика: {detail}"
+    )
 
 
 def parse_card(url: str, text: str) -> dict | None:
@@ -146,6 +241,7 @@ async def already_imported(client: httpx.AsyncClient, doc_id: str, version: str)
     response.raise_for_status()
     return bool(response.json())
 
+
 async def download_pdf(client: httpx.AsyncClient, doc_id: str, version: str) -> bytes:
     response = await client.get(
         API_URL,
@@ -172,9 +268,13 @@ async def main():
     if not 1 <= args.limit <= MAX_DOCUMENTS_PER_RUN:
         raise ValueError(f"--limit должен быть от 1 до {MAX_DOCUMENTS_PER_RUN}")
 
-    headers = {"User-Agent": USER_AGENT}
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,application/xml,application/json;q=0.9,*/*;q=0.8",
+    }
     async with httpx.AsyncClient(timeout=45, follow_redirects=True, headers=headers) as client:
         urls = await discover_urls(client)
+        print(json.dumps({"catalogue_card_urls": len(urls)}, ensure_ascii=False))
         records = []
         for url in urls:
             try:
@@ -196,12 +296,10 @@ async def main():
             return
 
         imported = []
-        # Existing registry_id/version records are skipped by the importer check below.
         for item in records:
             if len(imported) >= args.limit:
                 break
             doc_id, version = item["id"], item["version"]
-            source_url = item["source_url"]
             try:
                 if await already_imported(client, doc_id, version):
                     print(json.dumps({"id": doc_id, "version": version, "skipped": "already imported"}, ensure_ascii=False))
@@ -215,7 +313,7 @@ async def main():
                         path=tmp_path,
                         title=item["title"],
                         source_type="clinical",
-                        source_url=source_url,
+                        source_url=item["source_url"],
                         publisher=item["publisher"],
                         version=version,
                         approved_date=item["year"],
