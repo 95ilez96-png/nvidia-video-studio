@@ -517,8 +517,27 @@ async def handle_vk_message(event: dict):
         answer = await ask_assistant(from_id, text or "Реши задачу на прикреплённом изображении. Сначала внимательно распознай условие, затем дай ответ с объяснением.", image_data_urls)
         await send_vk_message(peer_id, answer)
     except Exception as exc:
-        # Do not log message contents, credentials, or provider response bodies.
-        print(f"VK message processing failed: {type(exc).__name__}")
+        # Log only safe provider diagnostics; never log message contents, credentials, or response bodies.
+        if isinstance(exc, httpx.HTTPStatusError):
+            try:
+                provider_host = exc.request.url.host
+            except Exception:
+                provider_host = "unknown"
+            print(
+                f"VK message processing failed: HTTPStatusError "
+                f"status={exc.response.status_code} provider={provider_host}"
+            )
+        elif isinstance(exc, httpx.RequestError):
+            try:
+                provider_host = exc.request.url.host if exc.request else "unknown"
+            except Exception:
+                provider_host = "unknown"
+            print(
+                f"VK message processing failed: RequestError "
+                f"provider={provider_host} error={type(exc).__name__}"
+            )
+        else:
+            print(f"VK message processing failed: {type(exc).__name__}")
         if peer_id and acknowledged:
             try:
                 await send_vk_message(peer_id, "Не удалось подготовить ответ из-за технической ошибки. Попробуй повторить запрос чуть позже.")
