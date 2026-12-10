@@ -19,14 +19,11 @@ from starlette.routing import Mount, Route
 
 BASE_URL = os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1").rstrip("/")
 API_KEY = os.getenv("NVIDIA_API_KEY", "")
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
-OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
-OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-6.2-sol")
 PORT = int(os.getenv("PORT", "8000"))
 VK_GROUP_TOKEN = os.getenv("VK_GROUP_TOKEN", "")
 VK_CONFIRMATION_CODE = os.getenv("VK_CONFIRMATION_CODE", "")
 VK_CALLBACK_SECRET = os.getenv("VK_CALLBACK_SECRET", "")
-NVIDIA_MODEL = os.getenv("NVIDIA_MODEL", "poolside/laguna-xs-2.1")
+NVIDIA_MODEL = os.getenv("NVIDIA_MODEL", "").strip()
 VK_API_VERSION = "5.199"
 
 mcp = FastMCP(
@@ -181,40 +178,59 @@ def use_multi_agent_panel(user_text: str) -> bool:
     )
 
 
-async def call_openai_model(instructions: str, input_text, max_output_tokens: int = 2400) -> str:
-    """Call the OpenAI Responses API. input_text may include image content blocks."""
-    if not OPENAI_API_KEY:
-        raise RuntimeError("OPENAI_API_KEY is not configured.")
+async def resolve_nvidia_model() -> str:
+    """Choose a chat-capable model exposed to this NVIDIA API key."""
+    if NVIDIA_MODEL:
+        return NVIDIA_MODEL
+    async with httpx.AsyncClient(timeout=30) as client:
+        response = await client.get(f"{BASE_URL}/models", headers=auth_headers())
+        response.raise_for_status()
+        models = response.json().get("data", [])
+    ids = [
+        item.get("id", "")
+        for item in models
+        if isinstance(item, dict) and isinstance(item.get("id"), str) and item.get("id")
+    ]
+    excluded = ("embed", "rerank", "guard", "safety", "moderation", "tts", "asr", "audio", "video", "diffusion")
+    candidates = [name for name in ids if not any(term in name.lower() for term in excluded)]
+    if not candidates:
+        raise RuntimeError("NVIDIA API key has no visible candidate chat models.")
+    preferred = ("nemotron", "llama", "qwen", "deepseek", "mistral", "phi", "gemma", "instruct", "chat")
+    candidates.sort(key=lambda name: (
+        -sum(1 for term in preferred if term in name.lower()),
+        len(name),
+        name.lower(),
+    ))
+    selected = candidates[0]
+    print(f"Selected NVIDIA primary model: {selected}")
+    return selected
+
+
+async def call_nvidia_model(model: str, messages: list[dict], max_tokens: int = 2400) -> str:
     body = {
-        "model": OPENAI_MODEL,
-        "instructions": instructions,
-        "input": input_text,
-        "max_output_tokens": max_output_tokens,
-    }
-    headers = {
-        "Authorization": f"Bearer {OPENAI_API_KEY}",
-        "Content-Type": "application/json",
-        "Accept": "application/json",
+        "model": model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": 0.3,
+        "stream": False,
     }
     async with httpx.AsyncClient(timeout=180) as client:
         response = await client.post(
-            f"{OPENAI_BASE_URL}/responses",
-            headers=headers,
+            f"{BASE_URL}/chat/completions",
+            headers=auth_headers(),
             json=body,
         )
         response.raise_for_status()
         payload = response.json()
-    # Responses API returns text in output[].content[].text.
-    parts = []
-    for item in payload.get("output", []):
-        if item.get("type") == "message":
-            for part in item.get("content", []):
-                if part.get("type") == "output_text" and isinstance(part.get("text"), str):
-                    parts.append(part["text"])
-    answer = "\n".join(parts).strip()
-    if not answer:
-        raise RuntimeError("OpenAI returned an empty response.")
-    return answer
+    answer = payload.get("choices", [{}])[0].get("message", {}).get("content")
+    if isinstance(answer, list):
+        answer = "\n".join(
+            part.get("text", "") for part in answer
+            if isinstance(part, dict) and isinstance(part.get("text"), str)
+        )
+    if not isinstance(answer, str) or not answer.strip():
+        raise RuntimeError("NVIDIA returned an empty response.")
+    return answer.strip()
 
 
 async def ask_assistant(user_id: int, user_text: str, image_data_urls: list[str] | None = None) -> str:
@@ -232,79 +248,20 @@ async def ask_assistant(user_id: int, user_text: str, image_data_urls: list[str]
         f"{item.get('role', 'user')}: {item.get('content', '')}"
         for item in history[-8:]
     )
-    shared_context = (
+    full_input = (
         f"Вопрос пользователя:\n{user_text}\n\n"
         f"Контекст предыдущего диалога:\n{history_text or 'Нет'}\n\n"
         f"Фрагменты медицинской базы:\n{evidence_text}"
     )
-
-    # NVIDIA is the supporting expert panel. ChatGPT remains the final author.
-    panel_text = ""
-    if use_multi_agent_panel(user_text) and API_KEY:
-        agents = [
-            (
-                "Клинический эксперт",
-                os.getenv("NVIDIA_MODEL_CLINICAL", NVIDIA_MODEL),
-                "Проанализируй клиническую сторону вопроса. Приоритет — найденные официальные клинические рекомендации. Выдели подтверждённые положения, условия применимости, ограничения и пробелы. Не назначай лечение конкретному пациенту.",
-            ),
-            (
-                "Учебный эксперт",
-                os.getenv("NVIDIA_MODEL_EDUCATION", NVIDIA_MODEL),
-                "Проанализируй учебную сторону вопроса по предоставленным учебным материалам. Объясни механизмы, определения и логику. Не выдавай учебник за клиническую рекомендацию и не добавляй неподтверждённые источниками детали.",
-            ),
-            (
-                "Критический проверяющий",
-                os.getenv("NVIDIA_MODEL_REVIEW", NVIDIA_MODEL),
-                "Независимо проверь вопрос и доступные фрагменты. Найди противоречия, ошибки, устаревшие или недостаточные данные, опасные обобщения. Отдельно перечисли, что нельзя уверенно заключить.",
-            ),
-        ]
-
-        async def run_agent(role: str, model: str, instruction: str):
-            messages = [
-                {"role": "system", "content": MEDICAL_SYSTEM_PROMPT},
-                {"role": "system", "content": f"Твоя роль: {role}. {instruction}"},
-                {"role": "user", "content": shared_context},
-            ]
-            result = await call_nvidia_model(model, messages, 1200)
-            return f"Роль: {role}\nВывод:\n{result}"
-
-        results = await asyncio.gather(
-            *(run_agent(role, model, instruction) for role, model, instruction in agents),
-            return_exceptions=True,
-        )
-        panel_text = "\n\n".join(item for item in results if isinstance(item, str) and item.strip())
-        if not panel_text:
-            panel_text = "Вспомогательная панель NVIDIA не смогла завершить анализ. Дай ответ самостоятельно и обозначь неопределённость."
-
-    instructions = MEDICAL_SYSTEM_PROMPT + (
-        "\n\nТы — основная модель-автор ответа. NVIDIA может передавать вспомогательные экспертные замечания, "
-        "но не копируй их без проверки. Сверяй выводы с фрагментами базы знаний. "
-        "Клинические рекомендации используй для клинической тактики, учебные материалы — для объяснения. "
-        "Не выдумывай источники, версии, даты и факты. При расхождениях или недостатке данных прямо укажи ограничения."
-    )
-    full_input = shared_context
-    if panel_text:
-        full_input += "\n\nВспомогательный анализ NVIDIA (проверь его критически):\n" + panel_text
-
-    if OPENAI_API_KEY:
-        openai_input = [{"type": "input_text", "text": full_input}]
-        for image_url in (image_data_urls or []):
-            openai_input.append({"type": "input_image", "image_url": image_url, "detail": "high"})
-        answer = await call_openai_model(
-            instructions,
-            openai_input if image_data_urls else full_input,
-            3000 if panel_text else 2400,
-        )
-    else:
-        # Safe transition mode: keep the existing bot operational until the owner adds an OpenAI API key.
-        if not API_KEY:
-            raise RuntimeError("Neither OPENAI_API_KEY nor NVIDIA_API_KEY is configured.")
-        messages = [
-            {"role": "system", "content": MEDICAL_SYSTEM_PROMPT},
-            {"role": "user", "content": full_input},
-        ]
-        answer = await call_nvidia_model(NVIDIA_MODEL, messages, 2400)
-
+    model = await resolve_nvidia_model()
+    user_content = [{"type": "text", "text": full_input}]
+    for image_url in (image_data_urls or []):
+        user_content.append({"type": "image_url", "image_url": {"url": image_url}})
+    messages = [
+        {"role": "system", "content": MEDICAL_SYSTEM_PROMPT},
+        {"role": "user", "content": user_content if image_data_urls else full_input},
+    ]
+    answer = await call_nvidia_model(model, messages, 3000 if image_data_urls else 2400)
     dialogues[str(user_id)].append({"role": "user", "content": user_text[:4000]})
     dialogues[str(user_id)].append({"role": "assistant", "content": answer[:6000]})
     return answer
@@ -451,7 +408,7 @@ def get_vk_photo_urls(message: dict, max_photos: int = 4) -> list[str]:
 
 
 async def download_vk_images(urls: list[str], max_bytes: int = 8 * 1024 * 1024) -> list[str]:
-    """Download a small number of VK images and convert them to OpenAI-compatible data URLs."""
+    """Download a small number of VK images and convert them to data URLs."""
     images = []
     async with httpx.AsyncClient(timeout=40, follow_redirects=True) as client:
         for url in urls[:4]:
