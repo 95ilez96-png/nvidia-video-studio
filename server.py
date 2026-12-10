@@ -1,7 +1,11 @@
 import asyncio
+import logging
 import os
 import sys
 import time
+
+# Prevent HTTP client logs from exposing request URLs or credential-bearing parameters.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 from collections import defaultdict, deque
 
 import httpx
