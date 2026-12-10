@@ -592,7 +592,7 @@ app = Starlette(
         Route("/", root_status, methods=["GET", "HEAD"]),
         Route("/health", health_check, methods=["GET", "HEAD"]),
         Route("/vk/callback", vk_callback, methods=["POST"]),
-        Mount("/mcp", app=mcp.streamable_http_app()),
+        Mount("/", app=mcp.streamable_http_app()),
     ]
 )
 
